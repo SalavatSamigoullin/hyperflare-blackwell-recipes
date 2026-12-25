@@ -1070,3 +1070,20 @@
     timings are verified. Close when exported-core multi-GPU decode, verify,
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
+
+[ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
+    serving (`ignition export` and live `flare run CORE`, requiring Helios at
+    or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
+    asynchronous `Execution.grammar_delivery` enabled across remaining recipes
+    (`qwen38`, `glm53`, `glm54`, `gemma4`, etc.) and SM103 topologies. Verified
+    so far: unit wiring, `deepseek41/staged.py` CPU/CUDA speculative grammar,
+    sharded-vocabulary mask tests, and SM120 `FLARE_RUN_TP_CUDA_TESTS=1` suites
+    (`test_grammar_delivery_wiring.py`, `test_deepseek41_staged.py`,
+    `test_deepseek41_persistent_decode_cuda.py`, `test_qwen38_bootstrap.py`);
+    SM120 single-host TP4 default staged `deepseek41` (`staged_compile=True`,
+    `--vocabulary-parallel-sampling`, `C=64`, `MTP-7`) `ignition export` + live
+    `flare run CORE` constrained (`strict: true` JSON schema & DSML tool calls),
+    mixed, and unconstrained serving; and SM121 multi-host RoCE TP2 (`mistral5`)
+    and TP4 unstaged `deepseek41` serving. Close once remaining SM103 and
+    sibling multi-rank exported cores pass constrained and unconstrained serving
+    parity checks.
