@@ -13,6 +13,14 @@ PAGE_WORDS = PAGE_BYTES // 4
 
 
 @triton.jit
+def _sys_fence(Signal):
+    tl.debug_barrier()
+    sig_i32 = Signal.to(tl.pointer_type(tl.int32))
+    tl.atomic_add(sig_i32 + (tl.arange(0, 256) & 3), 0, sem="acq_rel", scope="sys")
+    tl.debug_barrier()
+
+
+@triton.jit
 def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
           COLUMNS: tl.constexpr, CACHE_PAGES: tl.constexpr, WORLD: tl.constexpr,
           MAXIMUM: tl.constexpr):
@@ -35,6 +43,7 @@ def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
                      keys, live[:, None])
             tl.store(Stage + destination + 2048 + row % 64, scales, live)
             first += tl.num_programs(0) * 4
+    _sys_fence(Signal)
     if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -59,6 +68,7 @@ def _unpack(Addresses, End, Ready, Output, Signal, WORLD: tl.constexpr, MAXIMUM:
                      keys, live[:, None])
             tl.store(Output + destination + 2048 + token % 64, scales, live)
             first += tl.num_programs(0) * 8
+    _sys_fence(Signal)
     if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -113,6 +123,7 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                          keys, live[:, None])
                 tl.store(Stage + destination + 2048 + row % 64, scales, live)
                 first += tl.num_programs(0) * 4
+    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -162,6 +173,7 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                          keys, live[:, None])
                 tl.store(Output + destination + 2048 + token % 64, scales, live)
                 first += stride * 8
+    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -220,6 +232,7 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                          keys, live[:, None])
                 tl.store(Stage + destination + 2048 + row % 64, scales, live)
                 first += tl.num_programs(0) * 4
+    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -295,6 +308,7 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                          keys, live[:, None])
                 tl.store(Output + destination + 2048 + token % 64, scales, live)
                 first += stride * 8
+    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -328,6 +342,7 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
                          keys, live[:, None])
                 tl.store(Output + gdst + 2048 + gtok % 64, scales, live)
                 first += tl.num_programs(0) * 8
+    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
