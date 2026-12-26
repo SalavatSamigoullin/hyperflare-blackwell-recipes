@@ -375,6 +375,11 @@ def _collective_reserve_sms(runtime) -> int:
                 f"SM-P2P all-gather runtime blocks must be a positive integer, got {blocks!r}"
             )
         return blocks
+    if _island_row_shard(runtime):
+        blocks = getattr(getattr(runtime, "island_rs", None), "blocks", None)
+        if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks <= 0:
+            return 16
+        return min(blocks, 32)
     return 2
 
 

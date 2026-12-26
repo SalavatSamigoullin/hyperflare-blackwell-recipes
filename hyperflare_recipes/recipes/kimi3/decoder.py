@@ -973,7 +973,7 @@ class PreparedDecoder:
                         source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.rs.{j}",
-                    )
+                    ).functional(session=session)
                     for j in range(n_sub)
                 )
                 ag_parts = tuple(
@@ -981,7 +981,7 @@ class PreparedDecoder:
                         shard_sub, total[j * reduce_step:(j + 1) * reduce_step],
                         runtime=rs_runtime, coordinator=coordinator, session=session,
                         name=f"{prefix}.ag.{j}",
-                    )
+                    ).functional(session=session)
                     for j in range(n_sub)
                 )
                 crs_ops = tuple(
@@ -1017,27 +1017,51 @@ class PreparedDecoder:
                 )
                 from hyperflare_recipes.components.collectives import _island_row_shard
 
-                use_ws_rs = bool(_island_row_shard(rs_runtime) and reduce_step >= 512)
-                crs_sm_src = (
-                    tuple(
+                is_island = _island_row_shard(rs_runtime)
+                use_ws_rs = bool(is_island and reduce_step >= 512)
+                if is_island:
+                    sm_transport = "ws_ro" if use_ws_rs else "sm_local"
+                    crs_sm_src = tuple(
                         PreparedReduceScatter(
-                            source[j * reduce_step:(j + 1) * reduce_step], shard_sub,
-                            runtime=rs_runtime, coordinator=coordinator, session=session,
-                            name=f"{prefix}.crs_ws.{j}", concurrent=True, transport="ws_ro",
+                            source[j * reduce_step : (j + 1) * reduce_step],
+                            shard_sub,
+                            runtime=rs_runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"{prefix}.crs_sm.{j}",
+                            concurrent=True,
+                            transport=sm_transport,
                         )
                         for j in range(n_sub)
                     )
-                    if use_ws_rs
-                    else rs_parts
-                )
-                crs_sm = tuple(
-                    ConcurrentReduceScatter(p, workspace=workspace, session=session, parallel_plans=rs_parallel).functional(session=session)
-                    for p in crs_sm_src
-                )
-                cag_sm = tuple(
-                    ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
-                    for p in ag_parts
-                )
+                    crs_sm = tuple(
+                        ConcurrentReduceScatter(
+                            p, workspace=workspace, session=session, parallel_plans=rs_parallel
+                        ).functional(session=session)
+                        for p in crs_sm_src
+                    )
+                    cag_sm_src = tuple(
+                        PreparedGatherShards(
+                            shard_sub,
+                            total[j * reduce_step : (j + 1) * reduce_step],
+                            runtime=rs_runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"{prefix}.cag_sm.{j}",
+                            concurrent=True,
+                            transport=sm_transport,
+                        )
+                        for j in range(n_sub)
+                    )
+                    cag_sm = tuple(
+                        ConcurrentGatherShards(
+                            p, workspace=workspace, session=session, parallel_plans=ag_parallel
+                        ).functional(session=session)
+                        for p in cag_sm_src
+                    )
+                else:
+                    crs_sm = crs
+                    cag_sm = cag
                 if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
                     for item in mlp.prefill_route_gather.concurrent:
                         required_sms = _collective_reserve_sms(getattr(item.gather, "runtime", None))
@@ -1295,7 +1319,6 @@ class PreparedDecoder:
                 kind = self.weights.config.layers[index]
                 write_block = index // size if boundary else -1
                 crs_halves = (crs[:sc], crs[sc:])
-                cag_halves = (cag[:sc], cag[sc:])
                 crs_sm_halves = (crs_sm[:sc], crs_sm[sc:])
                 cag_sm_halves = (cag_sm[:sc], cag_sm[sc:])
                 rs_halves = (rs_parts[:sc], rs_parts[sc:])
