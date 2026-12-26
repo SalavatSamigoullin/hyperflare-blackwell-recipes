@@ -158,7 +158,8 @@ class PreparedColumnPairGather:
     """
 
     def __init__(self, first, second, output_first, output_second, *, runtime,
-                 session, coordinator, name, buffers, allocator=None, concurrent=False):
+                 session, coordinator, name, buffers, allocator=None, concurrent=False,
+                 transport: str | None = None):
         world = runtime.world_size
         self.dma = _is_dma_runtime(runtime)
         self.island = _is_island_gather_runtime(runtime)
@@ -228,7 +229,7 @@ class PreparedColumnPairGather:
                     self.send[:end - begin],
                     self.received.view(-1)[:world * (end - begin) * columns].view(world * (end - begin), columns),
                     runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.{index}",
-                    concurrent=concurrent,
+                    concurrent=concurrent, transport=transport,
                 )
                 for index, (begin, end) in enumerate(self.bounds)
             )

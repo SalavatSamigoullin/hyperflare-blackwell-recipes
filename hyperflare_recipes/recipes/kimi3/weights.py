@@ -73,8 +73,24 @@ class ModelWeights:
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
             output_res_score = loader.score(f"{PREFIX}.output_attn_res_norm.weight",
                                             f"{PREFIX}.output_attn_res_proj.weight")
-            head = loader.load_tensor("language_model.lm_head.weight",
-                extent=slice(*shard.partition(config.vocabulary, alignment=64)))
+            from hyperflare_recipes.components.bf12_csr import bf12_csr_supported, pack_bf12_csr_head
+            head_rows = shard.partition(config.vocabulary, alignment=64)
+            head_source = loader._sources["language_model.lm_head.weight"]
+            pack_bf12_head = (
+                head_source.dtype == torch.bfloat16
+                and head_source.ndim == 2
+                and torch.device(device).type == "cuda"
+                and bf12_csr_supported(
+                    device,
+                    out_features=head_rows[1] - head_rows[0],
+                    in_features=int(head_source.shape[1]),
+                )
+            )
+            head = loader.load_tensor(
+                "language_model.lm_head.weight",
+                extent=slice(*head_rows),
+                temporary=pack_bf12_head,
+            )
             layers = []
             for index in range(len(config.layers)):
                 layers.append(loader.load_layer(index))
@@ -134,6 +150,12 @@ class ModelWeights:
             config = replace(config, draft=draft_spec)
             draft = DraftWeights.load(draft_checkpoint, config, device, shard, target_head=head, progress=progress,
                                       online_mxfp8=draft_online_mxfp8, **draft_args)
+        if pack_bf12_head:
+            csr_group = peers[0] if peers is not None else None
+            raw_head = head
+            head = pack_bf12_csr_head(raw_head, group=csr_group, unify_exp_lut=True)
+            del raw_head
+            torch.cuda.empty_cache()
         return cls(config, shard, embedding, norm, head, output_res_score, tuple(layers),
                    loader.scale_scratch, allocated_tensor_bytes(device) - before, vision=vision, draft=draft,
                    steering=steering)
@@ -287,7 +309,28 @@ class KimiWeightLoader(DirectWeightLoader):
                 source = self._sources[name + ".weight"]
                 if tuple(source.shape) != shape or source.dtype != torch.bfloat16:
                     raise ValueError(f"{name}: expected BF16 indexer projection {shape}")
-                attention["indexer." + key] = self.linear(name)
+            attention["indexer.wq_b"] = self.linear(a + ".indexer.wq_b")
+            wk_tmp = self.linear(a + ".indexer.wk", temporary=True)
+            wp_tmp = self.linear(a + ".indexer.weights_proj", temporary=True)
+            wk_weights = persistent_cat((wk_tmp, wp_tmp))
+            from ignition.preparation import provenance
+            wk_prov = provenance.lookup(wk_tmp)
+            wp_prov = provenance.lookup(wp_tmp)
+            if wk_prov is not None and wp_prov is not None:
+                provenance.record_sources(
+                    wk_weights,
+                    [*wk_prov["sources"], *wp_prov["sources"]],
+                    packing="bfloat16",
+                    concatenation_axis=0,
+                )
+            del wk_tmp, wp_tmp
+            attention["indexer.wk_weights"] = wk_weights
+            attention["indexer.wk"] = wk_weights[:d.head_dim]
+            attention["indexer.weights_proj"] = wk_weights[d.head_dim:]
+            if wk_prov is not None:
+                provenance.record_sources(attention["indexer.wk"], wk_prov["sources"], packing="bfloat16")
+            if wp_prov is not None:
+                provenance.record_sources(attention["indexer.weights_proj"], wp_prov["sources"], packing="bfloat16")
             for key in ("weight", "bias"):
                 name = a + ".indexer.k_norm." + key
                 source = self._sources[name]

@@ -151,6 +151,25 @@ def _as_b12x_weight(weight: BF12CSRLinearWeight | BF12CSRWeight) -> BF12CSRWeigh
     )
 
 
+def bf12_csr_supported(
+    device: torch.device | str,
+    *,
+    out_features: int | None = None,
+    in_features: int | None = None,
+) -> bool:
+    """Return True when ``device`` (and optional ``[N, K]`` geometry) supports BF12 + CSR GEMV."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return False
+    if out_features is not None and (out_features <= 0 or out_features % 16 != 0):
+        return False
+    if in_features is not None and (in_features <= 0 or in_features % 128 != 0 or in_features > 65535):
+        return False
+    from b12x.gemm import bf12_csr_gemv
+
+    return bool(bf12_csr_gemv.is_supported(dev))
+
+
 def _require_cuda_support(device: torch.device, context: str) -> None:
     if device.type != "cuda":
         raise ValueError(
@@ -164,11 +183,19 @@ def _require_cuda_support(device: torch.device, context: str) -> None:
         )
 
 
+def _group_uses_cpu(group: torch.distributed.ProcessGroup) -> bool:
+    try:
+        return str(torch.distributed.get_backend(group)).lower() == "gloo"
+    except (ValueError, RuntimeError, AttributeError):
+        return False
+
+
 @torch.no_grad()
 def pack_bf12_csr_head(
     weight: torch.Tensor,
     *,
     group: torch.distributed.ProcessGroup | None = None,
+    unify_exp_lut: bool = False,
 ) -> BF12CSRLinearWeight:
     """Losslessly pack a contiguous BF16 ``[N, K]`` weight into persistent BF12 + CSR storage.
 
@@ -177,20 +204,65 @@ def pack_bf12_csr_head(
     ``group`` with ``world_size > 1`` is supplied, ``csr_col_val`` is
     zero-padded to the cross-rank maximum ``nnz`` so all ranks present
     identical tensor shapes to AOT Inductor forward guards without changing any
-    row range in ``csr_row_ptr``.
+    row range in ``csr_row_ptr``. When ``unify_exp_lut`` is True, the 16-entry
+    exponent LUT is also unified across ``group`` via a global exponent
+    histogram so every rank shares one AOT ``compilation_variant``.
     """
     _require_cuda_support(weight.device, "BF12 + CSR lm_head packing")
     from b12x.gemm.bf12_csr_gemv import pack_bf12_csr_weight
 
-    packed = pack_bf12_csr_weight(weight)
+    shared_lut: tuple[int, ...] | None = None
+    if (
+        unify_exp_lut
+        and group is not None
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size(group) > 1
+    ):
+        # Unify the 16-entry exponent LUT across TP ranks so every rank produces the
+        # exact same compilation_variant and shares one AOT Inductor forward artifact.
+        counts = torch.zeros(256, dtype=torch.int64, device=weight.device)
+        pos_zero_count = torch.zeros((), dtype=torch.int64, device=weight.device)
+        rows = weight.shape[0]
+        step = max(16, min(rows, (4 * 1024 * 1024) // max(1, weight.shape[1]) // 16 * 16))
+        for start in range(0, rows, step):
+            u16 = weight[start : min(start + step, rows)].view(torch.uint16).to(torch.int32)
+            pos_zero_count += (u16 == 0).sum()
+            u16.bitwise_right_shift_(7).bitwise_and_(0xFF)
+            counts += torch.bincount(u16.reshape(-1), minlength=256)
+            del u16
+        counts[0] = counts[0] - pos_zero_count
+        use_cpu = _group_uses_cpu(group)
+        if use_cpu:
+            counts_cpu = counts.cpu()
+            torch.distributed.all_reduce(counts_cpu, op=torch.distributed.ReduceOp.SUM, group=group)
+            _, top_idx = torch.sort(counts_cpu, descending=True, stable=True)
+            top15 = torch.sort(top_idx[:15]).values.to(torch.uint8).tolist()
+            del counts_cpu
+        else:
+            torch.distributed.all_reduce(counts, op=torch.distributed.ReduceOp.SUM, group=group)
+            _, top_idx = torch.sort(counts, descending=True, stable=True)
+            top15 = torch.sort(top_idx[:15]).values.to(torch.uint8).cpu().tolist()
+        shared_lut = (*[int(v) for v in top15], 0)
+        del counts, pos_zero_count, top_idx
+        if not use_cpu:
+            torch.cuda.synchronize(weight.device)
+        torch.cuda.empty_cache()
+
+    packed = (
+        pack_bf12_csr_weight(weight, exp_lut=shared_lut)
+        if shared_lut is not None
+        else pack_bf12_csr_weight(weight)
+    )
     raw_col_val = packed.csr_col_val
     if (
         group is not None
         and torch.distributed.is_initialized()
         and torch.distributed.get_world_size(group) > 1
     ):
+        use_cpu = _group_uses_cpu(group)
+        sync_device = torch.device("cpu") if use_cpu else raw_col_val.device
         max_nnz_t = torch.tensor(
-            [raw_col_val.numel()], dtype=torch.int64, device=raw_col_val.device
+            [raw_col_val.numel()], dtype=torch.int64, device=sync_device
         )
         torch.distributed.all_reduce(
             max_nnz_t, op=torch.distributed.ReduceOp.MAX, group=group
@@ -200,8 +272,9 @@ def pack_bf12_csr_head(
         # the device, and flush pending-free caching-allocator events so an enclosing
         # CoreStorage.transient() exits with zero active_pending_free allocations.
         del max_nnz_t
-        torch.cuda.synchronize(raw_col_val.device)
-        torch.cuda.empty_cache()
+        if not use_cpu:
+            torch.cuda.synchronize(raw_col_val.device)
+            torch.cuda.empty_cache()
         if max_nnz > raw_col_val.numel():
             padded = torch.zeros(
                 (max_nnz,), dtype=raw_col_val.dtype, device=raw_col_val.device
@@ -212,15 +285,19 @@ def pack_bf12_csr_head(
     packed_dense = persistent_copy(packed.packed_dense)
     csr_row_ptr = persistent_copy(packed.csr_row_ptr)
     csr_col_val = persistent_copy(raw_col_val)
+    exp_lut = packed.exp_lut
+    out_features = packed.out_features
+    in_features = packed.in_features
+    del packed, raw_col_val
     for tensor in (packed_dense, csr_row_ptr, csr_col_val):
         record_numeric_tensor(tensor)
     return BF12CSRLinearWeight(
         packed_dense=packed_dense,
         csr_row_ptr=csr_row_ptr,
         csr_col_val=csr_col_val,
-        exp_lut=packed.exp_lut,
-        out_features=packed.out_features,
-        in_features=packed.in_features,
+        exp_lut=exp_lut,
+        out_features=out_features,
+        in_features=in_features,
     )
 
 

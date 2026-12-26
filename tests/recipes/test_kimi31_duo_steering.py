@@ -944,7 +944,7 @@ def test_split_kda_single_chunk_steers_both_precomputed_halves(mix_device, monke
     else:
         sampled = dec(meta)[0]
     _same_bits(sampled, reference)
-    assert synchronous == ([3] if site == "post_attn_res_mix" and not aux_stream else [1, 2, 3])
+    assert synchronous == ([3] if site == "post_attn_res_mix" else [1, 2, 3])
     dec.weights.steering = None
     dec._has_aux_stream = False
     plain = dec(meta)[0]

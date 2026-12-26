@@ -1246,7 +1246,8 @@ class PreparedReduceScatter:
     """
 
     def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
-                 has_addend=False, piece_slice: tuple[int, int] | None = None):
+                 has_addend=False, piece_slice: tuple[int, int] | None = None,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         if piece_slice is not None:
@@ -1318,7 +1319,8 @@ class PreparedReduceScatter:
                 raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             from b12x.comm import pcie
 
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = transport if transport is not None else ("ce_local" if concurrent else None)
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="reduce_scatter", out=output, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 
@@ -1567,7 +1569,8 @@ class PreparedGatherShards:
     participating rank declares the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False,
+                 transport: str | None = None):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
@@ -1630,7 +1633,8 @@ class PreparedGatherShards:
             from b12x.comm import pcie
 
             out_view = output.view(runtime.world_size, *source.shape)
-            plan_kwargs = {"transport": "ce_local"} if concurrent else {}
+            resolved_transport = transport if transport is not None else ("ce_local" if concurrent else None)
+            plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="all_gather", out=out_view, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
 

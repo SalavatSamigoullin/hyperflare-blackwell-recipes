@@ -160,10 +160,10 @@ class ResidualStream:
                 raw_mixed is not None, triton.next_power_of_2(hidden), tile, False, num_warps=warps)
 
         if steering is not None and not steer_sum:
-            final_out, final_mixed, gate_state = steer_attnres_mixture(
+            _, final_mixed, gate_state = steer_attnres_mixture(
                 raw_mixed, output, norm, eps=eps, output_eps=output_eps, steering=steering,
-                token_scale=token_scale, gate_state=gate_state, latch=gate_latch, gate_mode=gate_mode)
-            output.copy_(final_out)
+                token_scale=token_scale, gate_state=gate_state, latch=gate_latch, gate_mode=gate_mode,
+                inplace_output=True, return_mixed=(mixture is not None))
             if mixture is not None:
                 mixture.copy_(final_mixed)
         return (output, gate_state) if return_gate_state else output

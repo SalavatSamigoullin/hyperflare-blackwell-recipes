@@ -672,3 +672,106 @@ def test_aux_residual_mix_compiled_graph_matches_residual_stream_bit_exact(sourc
         assert torch.equal(blocks_cand, blocks_ref2)
     finally:
         graph.reset()
+
+
+def test_non_terminal_prefill_skips_final_layer_mlp_and_concurrent_shared_expert(monkeypatch):
+    """Non-sampling prefill without scoring or aux capture skips the dead final-layer MLP.
+
+    When sample=False on the last layer, the MLP output is unread, so Inductor DCE can prune
+    the shared-expert join while keeping the auxiliary-stream fork alive and causing
+    cudaErrorStreamCaptureUnjoined during graph capture.
+    """
+    tokens, hidden = 8, 64
+    block_size = 4
+    eps = 1e-6
+
+    def _cpu_mix(self, update, mode, **kwargs):
+        out = kwargs.get("output")
+        return update if out is None else out.copy_(update)
+
+    monkeypatch.setattr(kimi_residual.ResidualStream, "mix", _cpu_mix)
+
+    dec = object.__new__(PreparedDecoder)
+    dec.weights = SimpleNamespace(
+        config=SimpleNamespace(
+            text={"attn_res_block_size": block_size, "rms_norm_eps": eps},
+            layers=("kda", "mla"),
+        ),
+        shard=SimpleNamespace(rank=0, world_size=1),
+        output_res_score=torch.zeros(hidden, dtype=torch.float32),
+        norm=torch.ones(hidden, dtype=torch.bfloat16),
+    )
+    dec.mode = "prefill"
+    dec.sample = False
+    dec.vision_state = None
+    dec.tokens = tokens
+    dec.hidden = hidden
+    dec.sequences = 1
+    dec.verification_columns = 1
+    dec.shared_index_type = None
+    dec.index_shards = None
+    dec.replay = None
+    dec.scoring = None
+    dec.compact_head = False
+    dec.row_mixes = None
+    dec.residual_blocks = 1
+    dec.auxiliary_layers = ()
+    dec.auxiliary_stream = None
+    dec.steering_state = None
+    dec.embedding = SimpleNamespace(
+        lookup=lambda ids, num_rows: torch.randn((tokens, hidden), dtype=torch.bfloat16),
+        gather=lambda local: local,
+    )
+    dec.head = lambda x: x
+    dec.pipeline_chunk = None
+    dec.reduce_step = None
+    dec.subchunks = 0
+    dec.row_shard_prefill = False
+    dec.split_kda = False
+    dec.shard_rows = None
+    dec.final_gather = None
+
+    attn_calls = []
+    mlp_calls = []
+    reduce_calls = []
+
+    def make_layer(layer_idx: int):
+        w = {
+            "attention_res_score": torch.zeros(hidden, dtype=torch.float32),
+            "input_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+            "mlp_res_score": torch.zeros(hidden, dtype=torch.float32),
+            "post_attention_layernorm": torch.ones(hidden, dtype=torch.bfloat16),
+        }
+
+        def _attn(x, _meta, **kwargs):
+            attn_calls.append(layer_idx)
+            return x * 0.5
+
+        def _mlp(x, **kwargs):
+            mlp_calls.append(layer_idx)
+            return x * 0.25
+
+        def _reduce(x):
+            reduce_calls.append(layer_idx)
+            return x
+
+        return (w, _attn, _mlp, _reduce, None, None)
+
+    dec.layers = [make_layer(0), make_layer(1)]
+    meta = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int32),
+        live_counts=torch.tensor([tokens, 1], dtype=torch.int32),
+        starts=torch.zeros(1, dtype=torch.int32),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        state_rows=torch.zeros(1, dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+    sampled, logits, aux, scoring_out = dec(meta)
+    assert sampled is None and logits is None and aux is None
+    assert scoring_out is None or (isinstance(scoring_out, tuple) and scoring_out[0] is None)
+    # Both layers run attention (writing KV/KDA caches), but only layer 0 runs reduce + MLP.
+    assert attn_calls == [0, 1]
+    assert mlp_calls == [0]
+    assert reduce_calls == [0, 0]
+
