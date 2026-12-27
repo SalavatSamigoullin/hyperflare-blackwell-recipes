@@ -901,7 +901,7 @@ class DeepSeek41TP3Policy:
             and not is_sm103
             and not tiered_offload
             and trellismx
-            and world == 2
+            and world in (2, 3)
         )
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
@@ -1289,11 +1289,11 @@ class DeepSeek41TP3Policy:
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
-                tight_vram_export=True,
-                indexer_bench_mib=32,
-                tuning_growth_mib=0,
-                compiler_worker_device_bytes=256 << 20,
-                unmap_dynamic_during_compile=True,
+                tight_vram_export=world == 2,
+                indexer_bench_mib=32 if world == 2 else 96,
+                tuning_growth_mib=0 if world == 2 else None,
+                compiler_worker_device_bytes=(256 << 20) if world == 2 else None,
+                unmap_dynamic_during_compile=world == 2,
             )
             prefill = PrefillSchedulePolicy(
                 staged_compile=False,
