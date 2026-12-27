@@ -10,14 +10,6 @@ from hyperflare_recipes.components.collectives import PreparedAllReduce
 
 
 @triton.jit
-def _sys_fence(Signal):
-    tl.debug_barrier()
-    sig_i32 = Signal.to(tl.pointer_type(tl.int32))
-    tl.atomic_add(sig_i32 + (tl.arange(0, 256) & 3), 0, sem="acq_rel", scope="sys")
-    tl.debug_barrier()
-
-
-@triton.jit
 def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
           COLUMNS: tl.constexpr, CACHE_PAGES: tl.constexpr, PAGE: tl.constexpr,
           WORLD: tl.constexpr, MAXIMUM: tl.constexpr, WORDS: tl.constexpr, BLOCK: tl.constexpr):
@@ -37,7 +29,6 @@ def _pack(Cache, Table, End, Rank, Completed, Stage, Signal,
             tl.store(Stage + row[:, None] * WORDS + words[None, :], data,
                      mask=live[:, None] & (words[None, :] < WORDS))
             first += tl.num_programs(0) * 4
-    _sys_fence(Signal)
     if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -55,11 +46,10 @@ def _unpack(Addresses, End, Ready, Output, Signal,
             source = tl.load(Addresses + row % WORLD).to(tl.pointer_type(tl.int32))
             data = tl.load(source[:, None] + (row[:, None] // WORLD) * WORDS + words[None, :],
                            mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                           cache_modifier=".cv")
+                           eviction_policy="evict_first")
             tl.store(Output + row[:, None] * WORDS + words[None, :], data,
                      mask=live[:, None] & (words[None, :] < WORDS))
             first += tl.num_programs(0) * 8
-    _sys_fence(Signal)
     if tl.program_id(0) == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -109,7 +99,6 @@ def _push_direct_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                 tl.store(Stage + row[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
                 first += tl.num_programs(0) * 4
-    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -133,7 +122,7 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 live = row < owner_end
                 data = tl.load(Stage + slot_off + row[:, None] * WORDS + words[None, :],
                                mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                               cache_modifier=".cv")
+                               eviction_policy="evict_first")
                 grow = row * WORLD + owner
                 tl.store(Output + grow[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
@@ -148,11 +137,10 @@ def _unpack_direct_or_mrd(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 source = tl.load(Addresses + row % WORLD).to(tl.pointer_type(tl.int32))
                 data = tl.load(source[:, None] + (row[:, None] // WORLD) * WORDS + words[None, :],
                                mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                               cache_modifier=".cv")
+                               eviction_policy="evict_first")
                 tl.store(Output + row[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
                 first += stride * 8
-    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -210,7 +198,6 @@ def _twohop_hop1_or_pack(Cache, Table, End, Rank, Completed, Stage, Addresses, O
                 tl.store(Stage + row[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
                 first += tl.num_programs(0) * 4
-    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -239,8 +226,7 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                     row = (first + tl.arange(0, 4)).to(tl.int64)
                     live = row < twin_end
                     data = tl.load(Stage + twin_off + row[:, None] * WORDS + words[None, :],
-                                   mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                                   cache_modifier=".cv")
+                                   mask=live[:, None] & (words[None, :] < WORDS), other=0)
                     tl.store(dst_base + twin_off + row[:, None] * WORDS + words[None, :], data,
                              mask=live[:, None] & (words[None, :] < WORDS))
                     if target_idx == 0:
@@ -256,7 +242,7 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 live = row < peer_end
                 data = tl.load(Stage + peer_off + row[:, None] * WORDS + words[None, :],
                                mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                               cache_modifier=".cv")
+                               eviction_policy="evict_first")
                 grow = row * WORLD + local_peer
                 tl.store(Output + grow[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
@@ -271,11 +257,10 @@ def _twohop_hop2_or_unpack(Stage, Addresses, End, Rank, Ready, Output, Signal,
                 source = tl.load(Addresses + row % WORLD).to(tl.pointer_type(tl.int32))
                 data = tl.load(source[:, None] + (row[:, None] // WORLD) * WORDS + words[None, :],
                                mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                               cache_modifier=".cv")
+                               eviction_policy="evict_first")
                 tl.store(Output + row[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
                 first += stride * 8
-    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
@@ -302,12 +287,11 @@ def _twohop_unpack_tail(Stage, End, Rank, Ready, Output, Signal,
                 live = row < owner_end
                 data = tl.load(Stage + slot_off + row[:, None] * WORDS + words[None, :],
                                mask=live[:, None] & (words[None, :] < WORDS), other=0,
-                               cache_modifier=".cv")
+                               eviction_policy="evict_first")
                 grow = row * WORLD + owner
                 tl.store(Output + grow[:, None] * WORDS + words[None, :], data,
                          mask=live[:, None] & (words[None, :] < WORDS))
                 first += tl.num_programs(0) * 4
-    _sys_fence(Signal)
     if tl.program_id(0) == 0 and target_idx == 0:
         tl.store(Signal + tl.arange(0, 8), 0)
 
