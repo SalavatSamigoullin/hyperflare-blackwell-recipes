@@ -623,6 +623,7 @@ def _build_steer_attnres_mixture_kernel():
             mixed_base = MixedOutPtr + row * mixed_stride
 
         ts = tl.load(TokenScalePtr + row * scale_stride).to(tl.float32)
+        eps_f = tl.cast(eps, tl.float32)
         gate_in = tl.full((), -1.0 if DYNAMIC_META else 0.0, tl.float32)
         if HAS_GATE_IN:
             gate_in = tl.load(GateInPtr + row * gate_in_stride).to(tl.float32)
@@ -637,17 +638,17 @@ def _build_steer_attnres_mixture_kernel():
             s1_chk = tl.load(StrengthPtr + strength_stride).to(tl.float32) if RANK >= 2 else tl.full((), 0.0, tl.float32)
             s2_chk = tl.load(StrengthPtr + 2 * strength_stride).to(tl.float32) if RANK == 3 else tl.full((), 0.0, tl.float32)
             layer_has_strength = (s0_chk != 0.0) | (s1_chk != 0.0) | (s2_chk != 0.0)
+            skip_row = (ts == 0.0) | ((~layer_has_probe) & (~layer_has_strength))
         else:
-            dyn_tau = gate_tau
-            dyn_temp = gate_temp
-            dyn_latch = LATCH
-            dyn_hard = HARD_GATE
+            dyn_tau = tl.cast(gate_tau, tl.float32)
+            dyn_temp = tl.cast(gate_temp, tl.float32)
             layer_has_probe = HAS_GATE_PROBE
             layer_has_strength = HAS_STRENGTH
+            skip_row = ts == 0.0
 
         # Fast path when this token has steering disabled (steering_scale == 0.0)
         # or this slot layer is inactive (omitted from the runtime overlay).
-        if ts == 0.0 or (DYNAMIC_META and (not layer_has_probe) and (not layer_has_strength)):
+        if skip_row:
             if WRITE_STATE:
                 if (not DYNAMIC_META) and HAS_GATE_PROBE:
                     sum_sq = tl.full((), 0.0, tl.float32)
@@ -659,12 +660,12 @@ def _build_steer_attnres_mixture_kernel():
                         sum_sq += tl.sum(x * x, 0)
                         gp = tl.load(GateProbePtr + cols, mask, other=0.0).to(tl.float32)
                         dot_probe += tl.sum(x * gp, 0)
-                    inv_rms = tl.rsqrt(sum_sq / HIDDEN + eps)
-                    proj = dot_probe * inv_rms
+                    inv_rms = tl.rsqrt(sum_sq / HIDDEN + eps_f)
+                    proj = (dot_probe * inv_rms).to(tl.float32)
                     if HARD_GATE:
-                        g = tl.where(proj >= gate_tau, 1.0, 0.0)
+                        g = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
                     else:
-                        g = tl.sigmoid((proj - gate_tau) / gate_temp)
+                        g = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
                     if LATCH and HAS_GATE_IN:
                         g = tl.maximum(gate_in, g)
                     tl.store(NewStatePtr + row * new_state_stride, g)
@@ -711,26 +712,43 @@ def _build_steer_attnres_mixture_kernel():
                     c2 += tl.sum(x * rb2, 0)
 
         if layer_has_probe:
-            inv_rms = tl.rsqrt(sum_sq / HIDDEN + eps)
-            proj = dot_probe * inv_rms
-            if dyn_hard:
-                g = tl.where(proj >= dyn_tau, 1.0, 0.0)
+            inv_rms = tl.rsqrt(sum_sq / HIDDEN + eps_f)
+            proj = (dot_probe * inv_rms).to(tl.float32)
+            if DYNAMIC_META:
+                g_hard = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
+                g_soft = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
+                g = tl.where(dyn_hard, g_hard, g_soft).to(tl.float32)
             else:
-                g = tl.sigmoid((proj - dyn_tau) / dyn_temp)
-            if dyn_latch and HAS_GATE_IN:
-                g = tl.where(gate_in >= 0.0, tl.maximum(gate_in, g), g)
+                if HARD_GATE:
+                    g = tl.where(proj >= dyn_tau, 1.0, 0.0).to(tl.float32)
+                else:
+                    g = tl.sigmoid((proj - dyn_tau) / dyn_temp).to(tl.float32)
+            if HAS_GATE_IN:
+                if DYNAMIC_META:
+                    latched_g = tl.where(gate_in >= 0.0, tl.maximum(gate_in, g), g)
+                    g = tl.where(dyn_latch, latched_g, g)
+                elif LATCH:
+                    g = tl.maximum(gate_in, g)
             if WRITE_STATE:
-                tl.store(NewStatePtr + row * new_state_stride, tl.where(dyn_latch, g, gate_in))
-            eff_scale = tl.where(g == 0.0, 0.0, ts * g)
+                out_state = tl.where(dyn_latch, g, gate_in) if DYNAMIC_META else g
+                tl.store(NewStatePtr + row * new_state_stride, out_state)
+            eff_scale = tl.where(g == 0.0, 0.0, ts * g).to(tl.float32)
         else:
             if WRITE_STATE:
                 tl.store(NewStatePtr + row * new_state_stride, gate_in)
-            if dyn_latch and HAS_GATE_IN:
-                eff_scale = tl.where(gate_in < 0.0, ts, tl.where(gate_in == 0.0, 0.0, ts * gate_in))
+            if HAS_GATE_IN:
+                if DYNAMIC_META:
+                    latched_scale = tl.where(gate_in < 0.0, ts, tl.where(gate_in == 0.0, 0.0, ts * gate_in))
+                    eff_scale = tl.where(dyn_latch, latched_scale, ts).to(tl.float32)
+                elif LATCH:
+                    eff_scale = tl.where(gate_in == 0.0, 0.0, ts * gate_in).to(tl.float32)
+                else:
+                    eff_scale = ts
             else:
                 eff_scale = ts
 
-        if eff_scale == 0.0 or (not layer_has_strength):
+        skip_proj = (eff_scale == 0.0) | (~layer_has_strength) if DYNAMIC_META else (eff_scale == 0.0)
+        if skip_proj:
             if not INPLACE_OUT:
                 src_u = unsteered_base.to(tl.pointer_type(tl.uint16))
                 dst_o = out_base.to(tl.pointer_type(tl.uint16))
