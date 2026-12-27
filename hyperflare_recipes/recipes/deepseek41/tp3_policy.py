@@ -895,6 +895,14 @@ class DeepSeek41TP3Policy:
             and not trellismx
             and world in (3, 4)
         )
+        is_roce_sm121_trellismx = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not tiered_offload
+            and trellismx
+            and world == 2
+        )
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
         is_trellismx_offload = is_trellismx_pcie and bool(tiered_offload)
@@ -1221,6 +1229,81 @@ class DeepSeek41TP3Policy:
                 prefill_shared_preinit_scatter=True,
                 prefill_strided_ffn_a=True,
                 async_csf_decode=True,
+                wo_micro_chunk=True,
+            )
+            decode = DecodeFusionPolicy(
+                spec_graph_budget=int(speculative_graph_budget),
+                fuse_decode_prologue=True,
+                rotary_once=True,
+                glue_pass2=True,
+                mma_pad_once=True,
+                fuse_window_writer=True,
+                a16_qkv=True,
+                pin_small_qproj=False,
+                pin_mid_qkv_norm=False,
+                hoist_decode_l1_engram=False,
+                engram_side_layers=frozenset({1, 14}),
+                engram_side_split=False,
+                engram2_dsa_overlap=False,
+                engram_low_prio_mode="after_q_b",
+                index_side_stream=True,
+                dsa_r2_hoist_kva=True,
+                context_side_stream=use_dspark_markov,
+                defer_aux_mhc=True,
+                vocab_fused_summary=use_vp,
+                deferred_vocab_norm=use_vp,
+                markov_batched_opt=3,
+                draft_head_auto_act=True,
+                verify_score_block=2048,
+                verify_correction_block=256,
+                logprob_single_exchange=use_vp,
+                single_row_commit=True,
+                roce_l2_prefetch=True,
+            )
+            return cls(
+                world_size=world,
+                prefill_chunk_size=chunk,
+                row_shard_prefill=bool(row_shard_prefill),
+                row_shard_attention=bool(row_shard_attention),
+                memory=memory,
+                prefill=prefill,
+                decode=decode,
+                resident_budget_bytes=resident_budget_bytes,
+                dcp_degree=dcp_degree,
+            )
+
+        if is_roce_sm121_trellismx:
+            use_dspark_markov = bool(dspark and not is_dfly2)
+            use_vp = bool(vocabulary_parallel_sampling)
+            memory = MemoryPlacementPolicy(
+                embed_host=False,
+                vision_host=False,
+                markov_embed_host=False,
+                peer_slab=False,
+                zero_rep_attention=False,
+                share_engram_token_map=True,
+                trim_vocab_gather=use_vp,
+                skip_draft_vocab_gather=use_vp and use_dspark_markov,
+                share_vocab_columns=use_vp,
+                share_engram_residual=True,
+                engram_single_chunk_decode=True,
+                scratch_pool_split=8,
+                examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=True,
+                indexer_bench_mib=32,
+                tuning_growth_mib=0,
+                compiler_worker_device_bytes=256 << 20,
+                unmap_dynamic_during_compile=True,
+            )
+            prefill = PrefillSchedulePolicy(
+                staged_compile=False,
+                engram_no_readiness_barrier=True,
+                engram_lookup_mode="vec4",
+                index_side_prefill=True,
+                prefill_shared_overlap=True,
+                prefill_shared_preinit_scatter=True,
+                prefill_strided_ffn_a=False,
+                async_csf_decode=False,
                 wo_micro_chunk=True,
             )
             decode = DecodeFusionPolicy(
