@@ -392,7 +392,7 @@ def pack_bf12_csr_head(
     del packed, raw_dense, raw_row_ptr, raw_col_val
     for tensor in (packed_dense, csr_row_ptr, csr_col_val):
         record_numeric_tensor(tensor)
-    return BF12CSRLinearWeight(
+    result = BF12CSRLinearWeight(
         packed_dense=packed_dense,
         csr_row_ptr=csr_row_ptr,
         csr_col_val=csr_col_val,
@@ -400,6 +400,10 @@ def pack_bf12_csr_head(
         out_features=out_features,
         in_features=in_features,
     )
+    b12x_weight = result.as_b12x_weight()
+    if hasattr(b12x_weight, "validate_csr"):
+        b12x_weight.validate_csr()
+    return result
 
 
 class BF12CSRProjection:
