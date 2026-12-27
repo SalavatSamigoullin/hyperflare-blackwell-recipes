@@ -191,6 +191,107 @@ def _group_uses_cpu(group: torch.distributed.ProcessGroup) -> bool:
 
 
 @torch.no_grad()
+def _promote_bf12_csr_to_nnz(
+    weight: torch.Tensor,
+    packed_dense: torch.Tensor,
+    csr_row_ptr: torch.Tensor,
+    csr_col_val: torch.Tensor,
+    target_nnz: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Promote dense elements into CSR outliers so ``csr_row_ptr[-1] == target_nnz`` bit-exactly.
+
+    Distributes promoted entries across the lightest rows first so every row gains at most
+    ``ceil(extra / N)`` outliers, clears each promoted dense slot to ``(code=15, sm=0)``,
+    and keeps ``(row, col)`` strictly sorted and unique for ``b12x`` CSR contract validation.
+    """
+    local_nnz = int(csr_col_val.numel())
+    if target_nnz <= local_nnz:
+        return packed_dense, csr_row_ptr, csr_col_val
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if target_nnz > n * k:
+        raise ValueError(f"target_nnz {target_nnz} exceeds matrix size {n}x{k}")
+
+    device = packed_dense.device
+    extra = target_nnz - local_nnz
+    row_counts = (csr_row_ptr[1:].to(torch.int64) - csr_row_ptr[:-1].to(torch.int64))
+    existing_rows = (
+        torch.repeat_interleave(torch.arange(n, device=device, dtype=torch.int64), row_counts)
+        if local_nnz > 0
+        else torch.empty((0,), device=device, dtype=torch.int64)
+    )
+    existing_cols = (csr_col_val.to(torch.int64) & 0xFFFF) if local_nnz > 0 else torch.empty((0,), device=device, dtype=torch.int64)
+    existing_keys = torch.sort(existing_rows * k + existing_cols).values
+
+    row_order = torch.argsort(row_counts, stable=True)
+    chosen_rows: list[torch.Tensor] = []
+    chosen_cols: list[torch.Tensor] = []
+    remaining = extra
+    for col_idx in range(k):
+        if remaining <= 0:
+            break
+        cand_rows = row_order
+        cand_keys = cand_rows * k + col_idx
+        if existing_keys.numel() > 0:
+            pos = torch.searchsorted(existing_keys, cand_keys)
+            in_bounds = pos < existing_keys.numel()
+            safe_pos = torch.where(in_bounds, pos, torch.zeros_like(pos))
+            is_existing = in_bounds & (existing_keys[safe_pos] == cand_keys)
+            valid_rows = cand_rows[~is_existing]
+        else:
+            valid_rows = cand_rows
+        take = min(remaining, int(valid_rows.numel()))
+        if take > 0:
+            sel_rows = valid_rows[:take]
+            chosen_rows.append(sel_rows)
+            chosen_cols.append(torch.full((take,), col_idx, device=device, dtype=torch.int64))
+            remaining -= take
+    if remaining != 0:
+        raise RuntimeError(f"failed to promote {extra} BF12+CSR entries (short by {remaining})")
+
+    add_rows = torch.cat(chosen_rows)
+    add_cols = torch.cat(chosen_cols)
+    add_u16 = weight[add_rows, add_cols].view(torch.uint16).to(torch.int64)
+    add_col_val = ((add_u16 << 16) | add_cols).to(torch.uint32)
+
+    # Zero each promoted element's dense slot (sm=0, exp_code=15).
+    # Even and odd lanes touch distinct nibbles so two passes avoid read-modify-write races.
+    new_dense = packed_dense.clone()
+    tile = add_rows // 16
+    row_in_tile = add_rows % 16
+    half = row_in_tile // 8
+    grp = row_in_tile % 8
+    chunk = add_cols // 128
+    col_in_chunk = add_cols % 128
+    quad = col_in_chunk // 32
+    lane = col_in_chunk % 32
+    sm_off = half * 1024 + grp * 128 + quad * 32 + lane
+    new_dense[tile, chunk, sm_off] = 0
+    exp_off = 2048 + grp * 128 + quad * 32 + half * 16 + (lane // 2)
+    even = (lane & 1) == 0
+    if bool(even.any().item()):
+        new_dense[tile[even], chunk[even], exp_off[even]] = (
+            new_dense[tile[even], chunk[even], exp_off[even]] | 0x0F
+        )
+    odd = ~even
+    if bool(odd.any().item()):
+        new_dense[tile[odd], chunk[odd], exp_off[odd]] = (
+            new_dense[tile[odd], chunk[odd], exp_off[odd]] | 0xF0
+        )
+
+    all_rows = torch.cat((existing_rows, add_rows)) if local_nnz > 0 else add_rows
+    all_cols = torch.cat((existing_cols, add_cols)) if local_nnz > 0 else add_cols
+    all_col_val = torch.cat((csr_col_val, add_col_val)) if local_nnz > 0 else add_col_val
+    sort_idx = torch.argsort(all_rows * k + all_cols)
+    all_rows = all_rows[sort_idx]
+    new_col_val = all_col_val.view(torch.int32)[sort_idx].view(torch.uint32).contiguous()
+
+    new_counts = torch.bincount(all_rows, minlength=n)
+    new_row_ptr = torch.zeros((n + 1,), device=device, dtype=torch.int32)
+    new_row_ptr[1:] = torch.cumsum(new_counts, dim=0).to(torch.int32)
+    return new_dense, new_row_ptr, new_col_val
+
+
+@torch.no_grad()
 def pack_bf12_csr_head(
     weight: torch.Tensor,
     *,
@@ -201,12 +302,13 @@ def pack_bf12_csr_head(
 
     Allocates persistent ``CoreStorage``-backed tensors and records numeric
     metadata on every persistent tensor. When an explicit tensor-parallel
-    ``group`` with ``world_size > 1`` is supplied, ``csr_col_val`` is
-    zero-padded to the cross-rank maximum ``nnz`` so all ranks present
-    identical tensor shapes to AOT Inductor forward guards without changing any
-    row range in ``csr_row_ptr``. When ``unify_exp_lut`` is True, the 16-entry
-    exponent LUT is also unified across ``group`` via a global exponent
-    histogram so every rank shares one AOT ``compilation_variant``.
+    ``group`` with ``world_size > 1`` is supplied, ranks with fewer outliers
+    than the cross-rank maximum bit-exact promote ``max_nnz - local_nnz``
+    dense elements into CSR outliers so all ranks present identical
+    ``csr_col_val`` shapes to AOT Inductor forward guards while preserving
+    ``csr_row_ptr[-1] == csr_col_val.numel()``. When ``unify_exp_lut`` is True,
+    the 16-entry exponent LUT is also unified across ``group`` via a global
+    exponent histogram so every rank shares one AOT ``compilation_variant``.
     """
     _require_cuda_support(weight.device, "BF12 + CSR lm_head packing")
     from b12x.gemm.bf12_csr_gemv import pack_bf12_csr_weight
@@ -253,6 +355,8 @@ def pack_bf12_csr_head(
         if shared_lut is not None
         else pack_bf12_csr_weight(weight)
     )
+    raw_dense = packed.packed_dense
+    raw_row_ptr = packed.csr_row_ptr
     raw_col_val = packed.csr_col_val
     if (
         group is not None
@@ -276,19 +380,16 @@ def pack_bf12_csr_head(
             torch.cuda.synchronize(raw_col_val.device)
             torch.cuda.empty_cache()
         if max_nnz > raw_col_val.numel():
-            padded = torch.zeros(
-                (max_nnz,), dtype=raw_col_val.dtype, device=raw_col_val.device
+            raw_dense, raw_row_ptr, raw_col_val = _promote_bf12_csr_to_nnz(
+                weight, raw_dense, raw_row_ptr, raw_col_val, max_nnz
             )
-            if raw_col_val.numel() > 0:
-                padded[: raw_col_val.numel()].copy_(raw_col_val)
-            raw_col_val = padded
-    packed_dense = persistent_copy(packed.packed_dense)
-    csr_row_ptr = persistent_copy(packed.csr_row_ptr)
+    packed_dense = persistent_copy(raw_dense)
+    csr_row_ptr = persistent_copy(raw_row_ptr)
     csr_col_val = persistent_copy(raw_col_val)
     exp_lut = packed.exp_lut
     out_features = packed.out_features
     in_features = packed.in_features
-    del packed, raw_col_val
+    del packed, raw_dense, raw_row_ptr, raw_col_val
     for tensor in (packed_dense, csr_row_ptr, csr_col_val):
         record_numeric_tensor(tensor)
     return BF12CSRLinearWeight(
