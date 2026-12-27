@@ -1324,7 +1324,11 @@ class PreparedReduceScatter:
                 raise ValueError("piece_slice is only supported for PCIe DMA reduce-scatter")
             from b12x.comm import pcie
 
-            resolved_transport = transport if transport is not None else ("ce_local" if concurrent else None)
+            resolved_transport = (
+                transport
+                if transport is not None
+                else ("ws_ro" if source.shape[0] >= 512 else ("ce_local" if concurrent else None))
+            )
             plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="reduce_scatter", out=output, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
@@ -1638,7 +1642,11 @@ class PreparedGatherShards:
             from b12x.comm import pcie
 
             out_view = output.view(runtime.world_size, *source.shape)
-            resolved_transport = transport if transport is not None else ("ce_local" if concurrent else None)
+            resolved_transport = (
+                transport
+                if transport is not None
+                else ("ws_ro" if output.shape[0] >= 512 else ("ce_local" if concurrent else None))
+            )
             plan_kwargs = {"transport": resolved_transport} if resolved_transport is not None else {}
             self.plan = runtime.plan(source, operation="all_gather", out=out_view, **plan_kwargs)
             ranks = tuple(dist.get_process_group_ranks(runtime.island_rs.group))
