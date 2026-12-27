@@ -271,6 +271,8 @@ def _aux_residual_mix_steered(
     gate_probe: torch.Tensor | None,
     gate_tau: float,
     gate_temp: float,
+    gate_params: torch.Tensor | None,
+    global_meta: torch.Tensor | None,
     token_scale: torch.Tensor,
     gate_buf: torch.Tensor | None,
     has_gate_in: bool,
@@ -298,8 +300,10 @@ def _aux_residual_mix_steered(
         strength=strength_scalar if strength_tensor is None else strength_tensor,
         read_basis=read_basis,
         gate_probe=gate_probe,
-        gate_tau=None if gate_probe is None else gate_tau,
-        gate_temp=None if gate_probe is None else gate_temp,
+        gate_tau=None if (gate_probe is None or gate_params is not None) else gate_tau,
+        gate_temp=None if (gate_probe is None or gate_params is not None) else gate_temp,
+        gate_params=gate_params,
+        global_meta=global_meta,
     )
     with torch.cuda.stream(auxiliary):
         raw_mixed = torch.empty((rows, hidden), dtype=prefix.dtype, device=prefix.device)
@@ -324,7 +328,7 @@ def _aux_residual_mix_steered(
 @_aux_residual_mix_steered.register_fake
 def _fake_aux_residual_mix_steered(
     prefix, delta, blocks, score, norm, output, basis, strength_tensor, strength_scalar,
-    read_basis, gate_probe, gate_tau, gate_temp, token_scale, gate_buf, has_gate_in,
+    read_basis, gate_probe, gate_tau, gate_temp, gate_params, global_meta, token_scale, gate_buf, has_gate_in,
     gate_latch, gate_mode, eps, output_eps, sources, write, mode, auxiliary_stream,
 ) -> None:
     pass
@@ -1503,7 +1507,7 @@ class PreparedDecoder:
                     scale_half = token_scale[begin:end]
                     has_probe = layer.gate_probe is not None
                     has_gate_in = gate_state[half_idx] is not None
-                    if has_probe and sidecar.gate_latch:
+                    if (has_probe and sidecar.gate_latch) or layer.gate_params is not None:
                         if gate_state[half_idx] is None:
                             gate_state[half_idx] = torch.empty(
                                 (half_st, 1), dtype=torch.float32, device=delta_sh_half.device
@@ -1522,6 +1526,8 @@ class PreparedDecoder:
                         layer.gate_probe,
                         0.0 if layer.gate_tau is None else float(layer.gate_tau),
                         1.0 if layer.gate_temp is None else float(layer.gate_temp),
+                        layer.gate_params,
+                        layer.global_meta,
                         scale_half,
                         gate_buf,
                         has_gate_in,

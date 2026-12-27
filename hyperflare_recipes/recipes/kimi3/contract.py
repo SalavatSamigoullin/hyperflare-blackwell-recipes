@@ -53,7 +53,7 @@ def checkpoint_encoding(name, dtype, shape):
 
 
 def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens=PAGE_TOKENS, draft_lag=None,
-            vision=True, replicated: bool | None = None, steering: bool = False):
+            vision=True, replicated: bool | None = None, steering: bool = False, overlays=()):
     if replicated is not None and type(replicated) is not bool:
         raise ValueError("Kimi history region replicated flag must be a bool or None")
     is_replicated = (page_tokens == PAGE_TOKENS) if replicated is None else replicated
@@ -74,4 +74,5 @@ def prepare(signatures, buffers, pool, *, image_slots=4, vocabulary, page_tokens
         regions=[dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0), *regions],
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation, pending=pending, cursor=cursor),
         vision={**VISION, "feature_slots": image_slots} if vision else None,
-        frontend=FRONTEND if vision else frontend(vision=False), core_parameters=core_parameters)
+        frontend=FRONTEND if vision else frontend(vision=False), core_parameters=core_parameters,
+        overlays=overlays)

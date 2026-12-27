@@ -34,10 +34,14 @@ from hyperflare_recipes.recipes.kimi31.recipe import Kimi31Parameters, RECIPE
 from hyperflare_recipes.recipes.kimi31.steering import (
     KIMI31_DEFAULT_HIDDEN_SIZE,
     KIMI31_MAX_HEADER_BYTES,
+    KIMI31_STEERING_OVERLAY_BUFFER,
+    KIMI31_STEERING_OVERLAY_NAME,
     Kimi31LayerSteering,
     Kimi31SteeringSidecar,
     compute_layer_gate,
     effective_layer_scale,
+    kimi31_slot_bytes,
+    kimi31_slot_layout,
     steer_attnres_mixture,
     steer_residual,
     steering_sidecar_fingerprint,
@@ -1053,5 +1057,263 @@ def _check_replays(forward, scales, updates, check):
             for actual, reference in zip(outputs, expected, strict=True):
                 _same_bits(actual, reference)
             check(outputs, update)
+    finally:
+        graph.reset()
+
+
+def _populate_slot_from_spec(slot: Kimi31SteeringSidecar, tensors: dict[str, torch.Tensor],
+                             metadata: dict[str, str]) -> None:
+    """Apply overlay_spec byte rules onto slot.overlay_buffer (mirroring Helios materialize_overlay)."""
+    spec = slot.overlay_spec
+    assert spec is not None and slot.overlay_buffer is not None
+    raw = bytearray(spec["nbytes"])
+    by_key = {entry["key"]: entry for entry in spec["tensors"]}
+    for key in tensors:
+        assert key in by_key, f"unexpected tensor key {key}"
+    loaded: dict[str, tuple[int, int]] = {}
+    for entry in spec["tensors"]:
+        key = entry["key"]
+        if key not in tensors:
+            assert entry.get("optional", False)
+            continue
+        t = tensors[key].detach().cpu().contiguous().float()
+        assert list(t.shape)[1:] == entry["shape"][1:] if entry.get("pad_leading_dim") else list(t.shape) == entry["shape"]
+        if entry.get("pad_leading_dim"):
+            assert 1 <= t.shape[0] <= entry["shape"][0]
+        payload = t.numpy().tobytes()
+        off = entry["offset"]
+        raw[off : off + len(payload)] = payload
+        loaded[key] = (off, len(payload))
+    for entry in spec["tensors"]:
+        key = entry["key"]
+        if key in loaded:
+            continue
+        fb = entry.get("fallback_key")
+        if fb and fb in loaded:
+            src_off, src_len = loaded[fb]
+            off = entry["offset"]
+            raw[off : off + src_len] = raw[src_off : src_off + src_len]
+    for scalar in spec.get("metadata_scalars", ()):
+        choice_map = {c["value"]: c["scalar"] for c in scalar["choices"]}
+        val = choice_map[metadata[scalar["key"]]] if scalar["key"] in metadata else scalar["default_value"]
+        off = scalar["offset"]
+        raw[off : off + 4] = torch.tensor([float(val)], dtype=torch.float32).numpy().tobytes()
+    loaded_floats = torch.frombuffer(bytearray(raw), dtype=torch.float32).clone()
+    slot.overlay_buffer.copy_(loaded_floats.to(slot.overlay_buffer.device))
+
+
+def test_steering_slot_layout_contract_and_cli():
+    from google.protobuf import json_format
+
+    layout = kimi31_slot_layout()
+    assert layout["total_bytes"] == kimi31_slot_bytes() == 18_689_536
+    assert layout["header_bytes"] == 256
+    assert layout["layer_stride"] % 256 == 0
+
+    slot = Kimi31SteeringSidecar.allocate_slot("cpu", hidden_size=16, layer_count=4)
+    assert slot.overlay_buffer is not None
+    assert slot.overlay_buffer_name == KIMI31_STEERING_OVERLAY_BUFFER
+    assert torch.count_nonzero(slot.overlay_buffer) == 0
+    assert slot.overlay_spec is not None and slot.overlay_spec["name"] == KIMI31_STEERING_OVERLAY_NAME
+    proto = json_format.ParseDict(slot.overlay_spec, p.CoreOverlay())
+    assert proto.name == KIMI31_STEERING_OVERLAY_NAME
+    assert proto.buffer == KIMI31_STEERING_OVERLAY_BUFFER
+    assert proto.nbytes == slot.overlay_buffer.numel() * 4
+    assert len(proto.tensors) == 4 * 6
+    assert len(proto.metadata_scalars) == 2
+
+    # CLI flag, weight accounting, manifest serialization, and mutual exclusion.
+    checkpoint = RECIPE.checkpoints[0].alias
+    model = registry.resolve(checkpoint, recipes=(RECIPE,))
+    args = parse_args(["export", checkpoint, "--gpus", "0-15", "--steering-slot"], recipes=(RECIPE,))
+    params = preparation.resolve_parameters(model, args, world_size=16)
+    context = ParameterContext(recipe=RECIPE, checkpoint=model.checkpoint, world_size=16, defaults=RECIPE.parameters)
+    assert params.steering_slot is True
+    assert params.to_dict(context)["steering_slot"] is True
+    entries = {k: v for k, scope, v in params.manifest_parameters(context) if scope == ParameterScope.TARGET_WEIGHT}
+    assert entries["kimi31.steering_slot"] is True
+    plain = replace(params, steering_slot=False)
+    assert params.adjust_weights_bytes(0, context) - plain.adjust_weights_bytes(0, context) == kimi31_slot_bytes()
+    with pytest.raises(UsageError, match="mutually exclusive"):
+        replace(params, steering_sidecar="/tmp/any.safetensors")
+
+    # Prepared contract embeds the overlay cleanly.
+    inputs = BatchInputs.allocate(64, 2, "cpu", capacity=4, steering=True)
+    buffers = inputs.buffers()
+    buffers[KIMI31_STEERING_OVERLAY_BUFFER] = slot.overlay_buffer
+    row = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+    forward = (*inputs.buffers(), "sampling_grammar_mask")
+    signatures = {
+        "prefill": GraphSignature("prefill", 1, 64, forward),
+        "decode": GraphSignature("decode", 4, 1, forward),
+        **{kind: GraphSignature(kind, 4, 1, row) for kind in ("init", "restore", "snapshot")},
+    }
+    pool = SimpleNamespace(pages={}, layout=SimpleNamespace(row_bytes=64,
+                           region=lambda name: SimpleNamespace(offset=0, nbytes=8)))
+    prepared = contract.prepare(signatures, buffers, pool, vocabulary=163840, steering=True,
+                                overlays=(slot.overlay_spec,))
+    assert prepared["overlays"] == [slot.overlay_spec]
+    contract_msg = json_format.ParseDict(prepared, p.ModelContract())
+    assert len(contract_msg.overlays) == 1 and contract_msg.overlays[0].name == KIMI31_STEERING_OVERLAY_NAME
+
+
+@pytest.mark.parametrize("case", [
+    "latched_soft_rank2_fallback",
+    "unlatched_soft_rank2",
+    "latched_hard_mixed_inherited",
+    "ungated_with_latch_true",
+    "empty_zero_slot",
+])
+def test_steering_slot_matches_static_sidecar_bit_for_bit_cpu(tmp_path, case):
+    width, num_layers = 16, 4
+    torch.manual_seed(17)
+    raws = [torch.randn(5, width, dtype=torch.bfloat16) for _ in range(num_layers)]
+    originals = [torch.full_like(r, -2.0) for r in raws]
+    originals[0][4, :2] = torch.tensor([0x8000, 0x7F81], dtype=torch.uint16).view(torch.bfloat16)
+    norm = torch.linspace(0.5, 1.5, width).bfloat16()
+    scales = torch.tensor([[1.0], [2.0], [0.5], [1.5], [0.0]])
+
+    slot = Kimi31SteeringSidecar.allocate_slot("cpu", hidden_size=width, layer_count=num_layers)
+    static: Kimi31SteeringSidecar | None = None
+    if case != "empty_zero_slot":
+        path = tmp_path / f"{case}.safetensors"
+        meta = {"format": "flare-runtime-steering-v3", "schema_version": "3",
+                "model_type": "kimi_k31", "hidden_size": str(width), "num_layers": str(num_layers),
+                "read_site": "post_attn_res_mix"}
+        if case == "latched_soft_rank2_fallback":
+            meta.update(gate_latch="true", gate_mode="soft")
+            tensors = {**_directions(2, width, gated=True, dual=False), **_directions(3, width, gated=True, dual=False)}
+        elif case == "unlatched_soft_rank2":
+            meta.update(gate_latch="false", gate_mode="soft")
+            tensors = {**_directions(1, width, gated=True, dual=True), **_directions(3, width, gated=True, dual=False)}
+        elif case == "latched_hard_mixed_inherited":
+            meta.update(gate_latch="true", gate_mode="hard")
+            tensors = {**_directions(1, width, gated=True, dual=True), **_directions(2, width, gated=False, dual=False)}
+        else:  # ungated_with_latch_true
+            meta.update(gate_latch="true", gate_mode="soft")
+            tensors = {**_directions(2, width, gated=False, dual=True)}
+        save_file(tensors, path, metadata=meta)
+        static = Kimi31SteeringSidecar.load(path, "cpu", hidden_size=width, layer_count=num_layers)
+        _populate_slot_from_spec(slot, tensors, meta)
+
+    def run_stack(sidecar, scale_tensor):
+        gate = None
+        outs, taps = [], []
+        for idx in range(num_layers):
+            layer = None if sidecar is None else sidecar.layers.get(idx)
+            if layer is None:
+                outs.append(originals[idx])
+                taps.append(raws[idx])
+            else:
+                out, tap, gate = steer_attnres_mixture(
+                    raws[idx], originals[idx], norm, eps=1e-5, output_eps=1e-5,
+                    steering=layer, token_scale=scale_tensor, gate_state=gate,
+                    latch=sidecar.gate_latch, gate_mode=sidecar.gate_mode,
+                )
+                outs.append(out)
+                taps.append(tap)
+        return tuple(outs), tuple(taps)
+
+    compiled_slot = torch.compile(lambda s: run_stack(slot, s), fullgraph=True, backend="eager")
+    slot_outs, slot_taps = compiled_slot(scales)
+    ref_outs, ref_taps = run_stack(static, scales)
+    for so, ro, st, rt in zip(slot_outs, ref_outs, slot_taps, ref_taps, strict=True):
+        _same_bits(so, ro)
+        _same_bits(st, rt)
+    # Disabled row (index 4) preserves exact unsteered bits including -0.0 and NaN payload.
+    _same_bits(slot_outs[0][4], originals[0][4])
+    if case != "empty_zero_slot":
+        # Hot-zeroing the overlay buffer after compilation restores stock outputs with zero recompile.
+        slot.overlay_buffer.zero_()
+        zero_outs, zero_taps = compiled_slot(scales)
+        for zo, orig, zt, raw in zip(zero_outs, originals, zero_taps, raws, strict=True):
+            _same_bits(zo, orig)
+            _same_bits(zt, raw)
+
+
+@CUDA
+@torch.no_grad()
+def test_compiled_steering_slot_replays_hot_swapped_overlays_without_allocations(tmp_path):
+    width, num_layers = KIMI31_DEFAULT_HIDDEN_SIZE, 4
+    torch.manual_seed(29)
+    raws = [torch.randn(4, width, dtype=torch.bfloat16, device="cuda") for _ in range(num_layers)]
+    originals = [torch.full_like(r, -1.5) for r in raws]
+    norm = torch.linspace(0.5, 1.5, width, device="cuda").bfloat16()
+    scales = torch.tensor([[0.0], [1.0], [2.0], [0.5]], device="cuda")
+
+    slot = Kimi31SteeringSidecar.allocate_slot("cuda", hidden_size=width, layer_count=num_layers)
+
+    def forward_slot():
+        gate = None
+        outs = []
+        for idx in range(num_layers):
+            out, _, gate = steer_attnres_mixture(
+                raws[idx], originals[idx], norm, eps=1e-5, output_eps=1e-5,
+                steering=slot.layers[idx], token_scale=scales, gate_state=gate,
+                latch=True, gate_mode="soft", inplace_output=False, return_mixed=False,
+            )
+            outs.append(out)
+        return tuple(outs)
+
+    compiled = torch.compile(forward_slot, backend="inductor", fullgraph=True, dynamic=False)
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        for _ in range(3):
+            compiled()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_outs = compiled()
+
+    try:
+        # 1. Zero-initialized slot -> exact unsteered bits even with scale > 0.
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual, orig in zip(graph_outs, originals, strict=True):
+            _same_bits(actual, orig)
+
+        # 2. Hot-swap latched soft rank-2 overlay, then unlatched overlay, then zero again.
+        for label, meta, tensors in (
+            ("latched", {"format": "flare-runtime-steering-v3", "schema_version": "3",
+                         "model_type": "kimi_k31", "hidden_size": str(width), "num_layers": str(num_layers),
+                         "read_site": "post_attn_res_mix", "gate_latch": "true", "gate_mode": "soft"},
+             {**_directions(1, width, gated=True, dual=False), **_directions(3, width, gated=True, dual=False)}),
+            ("nolatch", {"format": "flare-runtime-steering-v3", "schema_version": "3",
+                         "model_type": "kimi_k31", "hidden_size": str(width), "num_layers": str(num_layers),
+                         "read_site": "post_attn_res_mix", "gate_latch": "false", "gate_mode": "hard"},
+             {**_directions(1, width, gated=True, dual=True), **_directions(2, width, gated=False, dual=False)}),
+        ):
+            path = tmp_path / f"{label}.safetensors"
+            save_file(tensors, path, metadata=meta)
+            static = Kimi31SteeringSidecar.load(path, "cuda", hidden_size=width, layer_count=num_layers)
+            _populate_slot_from_spec(slot, tensors, meta)
+            before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            # Compute reference with static sidecar.
+            ref_gate = None
+            for idx in range(num_layers):
+                layer = static.layers.get(idx)
+                if layer is None:
+                    ref_out = originals[idx]
+                else:
+                    ref_out, _, ref_gate = steer_attnres_mixture(
+                        raws[idx], originals[idx], norm, eps=1e-5, output_eps=1e-5,
+                        steering=layer, token_scale=scales, gate_state=ref_gate,
+                        latch=static.gate_latch, gate_mode=static.gate_mode,
+                        inplace_output=False, return_mixed=False,
+                    )
+                _same_bits(graph_outs[idx], ref_out)
+            # Disabled row 0 always preserves exact unsteered bits.
+            _same_bits(graph_outs[1][0], originals[1][0])
+
+        # 3. Zeroing slot restores stock output with zero recompile.
+        slot.overlay_buffer.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual, orig in zip(graph_outs, originals, strict=True):
+            _same_bits(actual, orig)
     finally:
         graph.reset()
