@@ -551,11 +551,23 @@ def test_inspect_replacement_budgets_pre_encoded_csf_qwen4_35b(tmp_path) -> None
                 encoding="csf",
             ),
         )
+        embedding_bytes = QWEN4_35B_GEOMETRY.vocab_size * QWEN4_35B_GEOMETRY.hidden_size * 2
         for world_size in (1, 2, 4):
+            replicated_embedding = (
+                embedding_bytes - embedding_bytes // world_size if world_size > 1 else 0
+            )
             native_bytes = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size)
             csf_bytes = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size, csf_params)
-            assert native_bytes == -(-(expected_device + expected_saving) // world_size) + router_pad
-            assert csf_bytes == -(-expected_device // world_size) + router_pad
+            assert (
+                native_bytes
+                == -(-(expected_device + expected_saving) // world_size)
+                + replicated_embedding
+                + router_pad
+            )
+            assert (
+                csf_bytes
+                == -(-expected_device // world_size) + replicated_embedding + router_pad
+            )
             assert csf_bytes < native_bytes
 
     # Preserves Qwen3.8's exact measured expansion_bytes when a CSF replacement is inspected.
