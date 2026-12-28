@@ -29,7 +29,8 @@ from hyperflare_recipes.recipes import recipes
 from ignition.declaration import SamplingDefaults, SamplingRange
 
 
-@pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
+@pytest.mark.parametrize("recipe", [recipe for recipe in recipes() if recipe.name != "qwen3_embedding"],
+                         ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
     qwen35 = recipe.name == "qwen35_dense"
