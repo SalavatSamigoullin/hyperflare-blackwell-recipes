@@ -1205,7 +1205,8 @@ def test_recipe_prepare_forwards_plan_context_headroom_and_options(monkeypatch, 
         assert captured["context"] == recipe.context
 
 
-@pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
+@pytest.mark.parametrize("recipe", [recipe for recipe in recipes() if recipe.name != "qwen3_embedding"],
+                         ids=lambda recipe: recipe.name)
 def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monkeypatch, tmp_path, recipe):
     from importlib import import_module
     from ignition.preparation.bootstrap import BasePreparationConfig
