@@ -1,3 +1,5 @@
+> **The branch `qlab` of this fork** is the project at `2bbdfb34` with two changes: DeepSeek V4.1 Flash in TrellisMX on three GB10 takes the policy its publisher tuned for two, the branch `trellismx-gb10-tp3`, and Qwen3-Embedding is served through stateless `ENCODE` graphs, the branch `qwen3-embedding`. A home lab builds its image of the exporter from it. Everything else is the work of [local-inference-lab/hyperflare-blackwell-recipes](https://github.com/local-inference-lab/hyperflare-blackwell-recipes).
+
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
 # Hyperflare Recipes
